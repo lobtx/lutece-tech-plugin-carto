@@ -40,6 +40,7 @@ import fr.paris.lutece.portal.service.upload.MultipartItem;
 import fr.paris.lutece.portal.service.admin.AccessDeniedException;
 import fr.paris.lutece.portal.service.file.FileServiceException;
 import fr.paris.lutece.portal.service.file.IFileStoreServiceProvider;
+import fr.paris.lutece.portal.service.file.implementation.DefaultFileStoreServiceProviderProducer;
 import fr.paris.lutece.portal.service.fileimage.FileImagePublicService;
 import fr.paris.lutece.portal.service.image.ImageResourceManager;
 import fr.paris.lutece.portal.service.util.AppException;
@@ -49,6 +50,7 @@ import fr.paris.lutece.portal.util.mvc.commons.annotations.Action;
 import fr.paris.lutece.portal.util.mvc.commons.annotations.View;
 import fr.paris.lutece.portal.web.cdi.mvc.Models;
 import fr.paris.lutece.portal.web.upload.MultipartHttpServletRequest;
+import fr.paris.lutece.util.bean.BeanUtil;
 import fr.paris.lutece.util.url.UrlItem;
 import fr.paris.lutece.util.ReferenceList;
 import fr.paris.lutece.util.html.AbstractPaginator;
@@ -58,6 +60,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -66,6 +69,8 @@ import jakarta.enterprise.context.SessionScoped;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import jakarta.servlet.http.HttpServletRequest;
+
+import org.apache.commons.lang3.StringUtils;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -149,8 +154,9 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
     private DataLayerMapTemplate _datalayermaptemplate;
     private List<Integer> _listIdDataLayerMapTemplates;
 
+    // the pictograms are public images of lutece-core: they are stored, served and removed by the provider of the public images
     @Inject
-    @Named( "defaultDatabaseFileStoreProvider" )
+    @Named( DefaultFileStoreServiceProviderProducer.PUBLIC_IMAGE_PROVIDER_NAME )
     private IFileStoreServiceProvider _fileStoreServiceProvider;
     
     @Inject
@@ -247,7 +253,7 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
     @Action( ACTION_CREATE_DATALAYERMAPTEMPLATE )
     public String doCreateDataLayerMapTemplate( HttpServletRequest request ) throws AccessDeniedException
     {
-        populate( _datalayermaptemplate, request, getLocale( ) );
+        populateKeepingPictogram( _datalayermaptemplate, request, getLocale( ) );
 
         // Check constraints
         if ( !validateBean( _datalayermaptemplate, VALIDATION_ATTRIBUTES_PREFIX ) )
@@ -344,6 +350,8 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
         Optional<DataLayerMapTemplate> optDataLayerMapTemplate = DataLayerMapTemplateHome.findByPrimaryKey( nId );
         _datalayermaptemplate = optDataLayerMapTemplate.orElseThrow( ( ) -> new AppException( ERROR_RESOURCE_NOT_FOUND ) );
         DataLayerMapTemplateHome.remove( nId );
+        // the pictogram is removed with its data layer map template
+        deletePictogram( _datalayermaptemplate.getIconImage( ) );
         if ( _datalayermaptemplate.getIdCoordinate( ) != 0 )
         {
             CoordonneeHome.remove( _datalayermaptemplate.getIdCoordinate( ) );
@@ -410,7 +418,7 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
     @Action( ACTION_MODIFY_DATALAYERMAPTEMPLATE )
     public String doModifyDataLayerMapTemplate( HttpServletRequest request ) throws AccessDeniedException
     {
-        populate( _datalayermaptemplate, request, getLocale( ) );
+        populateKeepingPictogram( _datalayermaptemplate, request, getLocale( ) );
 
         // Check constraints
         if ( !validateBean( _datalayermaptemplate, VALIDATION_ATTRIBUTES_PREFIX ) )
@@ -478,6 +486,8 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
         if ( zoneIconFileItem != null && zoneIconFileItem.getSize( ) > 0 )
         {
         	String strFileStoreKey = ImageResourceManager.addImageResource( FileImagePublicService.IMAGE_RESOURCE_TYPE_ID, zoneIconFileItem );
+        	// the pictogram that is replaced is removed
+        	deletePictogram( _datalayermaptemplate.getIconImage( ) );
             _datalayermaptemplate.setIconImage( strFileStoreKey );
         }
 
@@ -520,14 +530,10 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
     {
         //populate( _datalayermaptemplate, request, getLocale( ) );
     	int nId = Integer.parseInt( request.getParameter( PARAMETER_ID_DATALAYERMAPTEMPLATE ) );
-        DataLayerMapTemplate dataLayerMaptemplateUpdate = DataLayerMapTemplateHome.findByPrimaryKey( nId ).get( );
+        DataLayerMapTemplate dataLayerMaptemplateUpdate = DataLayerMapTemplateHome.findByPrimaryKey( nId )
+                .orElseThrow( ( ) -> new AppException( ERROR_RESOURCE_NOT_FOUND ) );
         
-        try 
-        {
-        	_fileStoreServiceProvider.delete( dataLayerMaptemplateUpdate.getIconImage( ) );
-		} catch (FileServiceException e) {
-			AppLogService.error(e);
-		}
+        deletePictogram( dataLayerMaptemplateUpdate.getIconImage( ) );
 
         dataLayerMaptemplateUpdate.setIconImage( "" );
 
@@ -536,5 +542,50 @@ public class DataLayerMapTemplateJspBean extends AbstractManageCartoJspBean<Inte
         resetListId( );
 
         return redirectView( request, VIEW_MANAGE_DATALAYERMAPTEMPLATES );
+    }
+
+    /**
+     * Populate a data layer map template with the parameters of the request. Its identifier and the key of its pictogram are never
+     * taken from the request: the pictogram is only given by the file that is uploaded.
+     *
+     * @param dataLayerMapTemplate
+     *            the data layer map template
+     * @param request
+     *            the request
+     * @param locale
+     *            the locale
+     */
+    static void populateKeepingPictogram( DataLayerMapTemplate dataLayerMapTemplate, HttpServletRequest request, Locale locale )
+    {
+        int nId = dataLayerMapTemplate.getId( );
+        String strIconImage = dataLayerMapTemplate.getIconImage( );
+
+        BeanUtil.populate( dataLayerMapTemplate, request, locale );
+
+        dataLayerMapTemplate.setId( nId );
+        dataLayerMapTemplate.setIconImage( strIconImage );
+    }
+
+    /**
+     * Remove the file of a pictogram
+     *
+     * @param strFileKey
+     *            the key of the file, may be empty
+     */
+    private void deletePictogram( String strFileKey )
+    {
+        if ( StringUtils.isBlank( strFileKey ) )
+        {
+            return;
+        }
+
+        try
+        {
+            _fileStoreServiceProvider.delete( strFileKey );
+        }
+        catch( FileServiceException | RuntimeException e )
+        {
+            AppLogService.error( "Unable to remove the pictogram file {}", strFileKey, e );
+        }
     }
 }
